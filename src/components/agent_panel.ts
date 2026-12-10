@@ -1,4 +1,5 @@
 import {
+  AfterViewInit,
   Component,
   Input,
   OnInit,
@@ -89,7 +90,7 @@ type HistoryMessageViewModel = ChatMessageViewModel;
   templateUrl: "./agent_panel.html",
   styleUrls: ["./agent_panel.scss"],
 })
-export class AIPanelComponent implements OnInit, OnDestroy {
+export class AIPanelComponent implements OnInit, AfterViewInit, OnDestroy {
   @Input() frontend: Frontend | undefined;
   @Input() terminal: BaseTerminalTabComponent<any> | undefined;
   @Output() closed = new EventEmitter<void>();
@@ -103,6 +104,7 @@ export class AIPanelComponent implements OnInit, OnDestroy {
   askUserInput?: ElementRef<HTMLInputElement>;
 
   private userIsNearBottom = true;
+  private measureCtx: CanvasRenderingContext2D | null = null;
 
   draftPrompt = "";
   messages: ChatMessageViewModel[] = [];
@@ -156,6 +158,11 @@ export class AIPanelComponent implements OnInit, OnDestroy {
     this.sessionStore = new SessionStore(this.platform.getConfigPath());
   }
 
+  ngAfterViewInit(): void {
+    // Size the input to fit the placeholder once the view is rendered
+    setTimeout(() => this.updatePromptWidth());
+  }
+
   ngOnInit(): void {
     this.config.store.aiAgent ??= {};
     this.config.store.aiAgent.llmEndpoint ??= "";
@@ -174,11 +181,13 @@ export class AIPanelComponent implements OnInit, OnDestroy {
     this.initializeSession();
     document.addEventListener("click", this.handleDocumentClick, true);
     document.addEventListener("keydown", this.handleDocumentKeydown, true);
+    window.addEventListener("resize", this.handlePanelResize);
   }
 
   ngOnDestroy(): void {
     document.removeEventListener("click", this.handleDocumentClick, true);
     document.removeEventListener("keydown", this.handleDocumentKeydown, true);
+    window.removeEventListener("resize", this.handlePanelResize);
     this.statusSubscription?.unsubscribe();
     this.statusSubscription = null;
     this.currentAbortController?.abort();
@@ -441,6 +450,7 @@ export class AIPanelComponent implements OnInit, OnDestroy {
   }
 
   autoResizeTextarea(): void {
+    this.updatePromptWidth();
     const textarea = this.promptInput?.nativeElement;
     if (!textarea) {
       return;
@@ -453,6 +463,71 @@ export class AIPanelComponent implements OnInit, OnDestroy {
 
     textarea.style.height = "auto";
     textarea.style.height = `${Math.min(textarea.scrollHeight, 120)}px`;
+  }
+
+  private handlePanelResize = (): void => {
+    this.updatePromptWidth();
+  };
+
+  /**
+   * Measure text with the textarea's font via canvas and size the field so the
+   * placeholder fully fits initially and the bar grows with the longest typed
+   * line, capped by the available panel width.
+   */
+  private updatePromptWidth(): void {
+    const textarea = this.promptInput?.nativeElement;
+    if (!textarea) {
+      return;
+    }
+    const parent = textarea.parentElement;
+    if (!parent) {
+      return;
+    }
+
+    const style = window.getComputedStyle(textarea);
+    const ctx = this.measureCtx ??= document.createElement("canvas").getContext("2d");
+    if (!ctx) {
+      return;
+    }
+    ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    if (style.letterSpacing !== "normal") {
+      (ctx as any).letterSpacing = style.letterSpacing;
+    } else {
+      (ctx as any).letterSpacing = "0px";
+    }
+
+    const padX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) +
+      parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth);
+
+    const textWidth = (text: string): number =>
+      text.split("\n").reduce((max, line) => Math.max(max, ctx.measureText(line).width), 0);
+
+    const placeholderWidth = textWidth(textarea.placeholder || "");
+    const valueWidth = this.draftPrompt ? textWidth(this.draftPrompt) : 0;
+
+    // Space the bar may occupy: panel width minus bar margins, bar padding, gap and the Send button
+    const sendButton = parent.querySelector<HTMLButtonElement>(".send-btn");
+    const barStyle = window.getComputedStyle(parent);
+    const dock = parent.parentElement ?? parent;
+    const reserved =
+      parseFloat(barStyle.paddingLeft) + parseFloat(barStyle.paddingRight) +
+      parseFloat(barStyle.borderLeftWidth) + parseFloat(barStyle.borderRightWidth) +
+      parseFloat(barStyle.gap || "8px") +
+      (sendButton ? sendButton.offsetWidth : 0) +
+      14; // bar side margins
+
+    const available = Math.max(dock.clientWidth - reserved, 120);
+
+    // Base state must fit the placeholder; with content, grow to the longest line.
+    // Buffer = width of "M" (canvas measureText runs slightly narrower than real DOM render)
+    const buffer = ctx.measureText("M").width;
+    const desired = Math.max(
+      padX + Math.max(placeholderWidth + buffer, valueWidth + buffer) + 4,
+      120
+    );
+    const width = Math.min(desired, available);
+
+    textarea.style.setProperty("--prompt-width", `${width}px`);
   }
 
   clearChat(): void {

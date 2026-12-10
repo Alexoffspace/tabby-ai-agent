@@ -143,7 +143,7 @@
 
   <div class="composer-error" *ngIf="lastError">{{ lastError }}</div>
 
-  <div class="input-area">
+  <div class="input-area" [class.sending]="sending">
     <textarea
       #promptInput
       class="form-control ai-input"
@@ -154,26 +154,30 @@
       (input)="autoResizeTextarea()"
       (keydown)="handleComposerKeydown($event)"
     ></textarea>
+    <span class="btn-slot" [class.slot-hidden]="!sending">
       <button
-        *ngIf="sending; else sendButton"
         class="btn btn-outline-danger send-btn"
         type="button"
+        [tabIndex]="-1"
         (click)="stopCurrentResponse()"
       >
         Stop
         <small class="kbd-hint">{{ getHotkeyLabel('stop-ai-agent-response') }}</small>
       </button>
+    </span>
+    <span class="btn-slot" [class.slot-hidden]="!hasExecutingShellCommand">
       <button
-        *ngIf="hasExecutingShellCommand"
         class="btn btn-outline-secondary force-read-btn"
         type="button"
+        [tabIndex]="-1"
         title="Read the current terminal output immediately"
         (click)="forceReadNow()"
       >
         Read output now
         <small class="kbd-hint">{{ getHotkeyLabel('force-read-terminal') }}</small>
       </button>
-    <ng-template #sendButton>
+    </span>
+    <span class="btn-slot" [class.slot-hidden]="sending">
       <button
         class="btn btn-primary send-btn"
         type="button"
@@ -182,7 +186,7 @@
       >
         Send
       </button>
-    </ng-template>
+    </span>
   </div>
 
   <div class="history-viewer-overlay" *ngIf="historyViewerOpen">

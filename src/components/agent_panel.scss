@@ -279,9 +279,9 @@
     flex-wrap: wrap;
     gap: 8px 10px;
     padding: 8px 15px;
-    border-top: 1.5px solid rgba(255, 255, 255, 0.13);
-    border-bottom: 1.5px solid rgba(255, 255, 255, 0.13);
-    border-radius: 0;
+    margin: 0 7px 0 7px;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 18px;
     background: var(--theme-bg-more);
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.08);
     flex: none;
@@ -1084,20 +1084,26 @@
 
 .input-area {
     display: flex;
-    gap: 8px;
+    gap: 0;
     align-items: flex-end;
-    padding: 12px 15px;
-    border-top: 1.5px solid rgba(255, 255, 255, 0.13);
-    border-radius: 0;
+    padding: 8px 10px;
+    margin: 0 7px 7px;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 18px;
     background: var(--theme-bg-more);
     box-shadow: 0 -4px 12px rgba(0, 0, 0, 0.12), 0 -1px 3px rgba(0, 0, 0, 0.08);
     position: relative;
     z-index: 2;
     flex: none;
+    width: fit-content;
+    max-width: calc(100% - 14px);
+    margin-left: auto;
+    margin-right: auto;
+    transition: max-width 0.3s ease;
 
     textarea,
     .ai-input {
-        flex: 1;
+        flex: 0 1 auto;
         resize: none;
         border-radius: 8px;
         font-size: 14px;
@@ -1110,6 +1116,11 @@
         user-select: text !important;
         -webkit-user-select: text !important;
         cursor: text;
+        // Width sized from TS via canvas measurement (fits placeholder, grows with content)
+        width: var(--prompt-width, 260px);
+        max-width: 100%;
+        transition: width 0.25s ease, max-width 0.3s ease, opacity 0.25s ease,
+            padding 0.25s ease, min-height 0.25s ease;
 
         &:focus {
             border-color: var(--theme-primary);
@@ -1120,7 +1131,28 @@
         }
     }
 
-    .send-btn {
+    .btn-slot {
+        flex-shrink: 0;
+        overflow: hidden;
+        display: inline-flex;
+        max-width: 400px;
+        opacity: 1;
+        transition: max-width 0.25s ease, opacity 0.2s ease;
+
+    }
+
+    // Hidden state: collapses smoothly (used instead of *ngIf so appearance animates too)
+    .btn-slot.slot-hidden {
+        max-width: 0;
+        opacity: 0;
+        pointer-events: none;
+        margin-left: 0 !important;
+        border-width: 0;
+        padding: 0;
+    }
+
+    .send-btn,
+    .force-read-btn {
         padding: 8px 16px;
         border-radius: 8px;
         flex-shrink: 0;
@@ -1129,12 +1161,32 @@
         align-items: center;
         gap: 8px;
         line-height: 1.4;
+        white-space: nowrap;
 
         .kbd-hint {
             font-size: 10px;
             font-weight: normal;
             opacity: 0.7;
             line-height: 1;
+        }
+    }
+
+    // Spacing between visible slots (gap replaced by margins so hidden slots collapse fully)
+    .btn-slot + .btn-slot {
+        margin-left: 8px;
+    }
+
+    // While a response is streaming: collapse the input field, bar shrinks smoothly
+    &.sending {
+        .ai-input {
+            width: 0 !important;
+            max-width: 0;
+            min-height: 38px;
+            opacity: 0;
+            padding-left: 0;
+            padding-right: 0;
+            border-width: 0;
+            pointer-events: none;
         }
     }
 }
