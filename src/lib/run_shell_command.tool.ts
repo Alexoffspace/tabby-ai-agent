@@ -3,6 +3,7 @@ import { CommandMonitorService } from "../services/command_monitor.service";
 import {
   CommandWaitResult,
   CompletionReason,
+  TerminalCommandStateMachine,
 } from "./terminal_command_state_machine";
 import { Tool, ToolArgDefinition, ToolExecutionContext } from "./tool_types";
 
@@ -13,9 +14,13 @@ interface RunShellCommandArgs {
 }
 
 export class RunShellCommandTool implements Tool {
+  /** Wall-clock start time of the current tracked command. */
+  private cmdStartedAtMs = 0;
+
   constructor(
     private terminal: BaseTerminalTabComponent<any>,
     private commandMonitor: CommandMonitorService,
+    private monitor?: TerminalCommandStateMachine,
   ) {}
 
   name(): string {
@@ -69,6 +74,7 @@ export class RunShellCommandTool implements Tool {
 
     // Snapshot the prompt and start tracking *before* sending the command.
     monitor.prepareBeforeSend(args.command);
+    this.cmdStartedAtMs = Date.now();
 
     this.terminal.sendInput(`${args.command}\r`);
     context?.onStateChange?.({
@@ -98,7 +104,13 @@ export class RunShellCommandTool implements Tool {
       }
       return output;
     }
-    return `${output}${this.noteForReason(result.reason)}`;
+    const elapsedSec = Math.round((Date.now() - this.cmdStartedAtMs) / 1000);
+    const trace = this.monitor?.getDetectorTrace().slice(-6) ?? [];
+    const traceBlock =
+      trace.length > 0
+        ? `\n[Detector trace (diagnostic, text lengths only):\n${trace.join("\n")}\n]`
+        : "";
+    return `${output}${this.noteForReason(result.reason)}${traceBlock}\n[Command still running: elapsed ~${elapsedSec}s total. Do not guess or exaggerate elapsed time — rely on this value.]`;
   }
 
   /** Collapse ANSI escapes and in-place carriage-return rewrites. */

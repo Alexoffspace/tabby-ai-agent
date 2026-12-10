@@ -298,8 +298,14 @@ export class TerminalContextService {
     const buffer = xterm.buffer.active;
     const lines: string[] = [];
 
-    const totalRows = buffer.baseY + buffer.cursorY + 1;
-    const startRow = Math.max(0, totalRows - n);
+    // In the normal buffer baseY+cursorY is the absolute bottom of the scrollback.
+    // In the alternate screen there is no scrollback (baseY is always 0), so the
+    // full viewport height is the correct span regardless of cursor position.
+    const totalRows =
+      buffer.type === "alternate"
+        ? xterm.rows
+        : buffer.baseY + buffer.cursorY + 1;
+    const startRow = Math.max(0, Math.min(totalRows - n, totalRows - 1));
 
     for (let i = startRow; i < totalRows; i++) {
       const line = buffer.getLine(i);

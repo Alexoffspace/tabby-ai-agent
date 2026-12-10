@@ -932,7 +932,11 @@ export class AIPanelComponent implements OnInit, OnDestroy {
 
     this.sessionTools = [
       new GetTerminalLinesTool(this.frontend, this.terminalContext, this.commandMonitor),
-      new RunShellCommandTool(this.terminal, this.commandMonitor),
+      new RunShellCommandTool(
+        this.terminal,
+        this.commandMonitor,
+        this.commandMonitor.get(this.frontend) ?? undefined,
+      ),
       new CancelCommandTool(this.terminal, this.commandMonitor),
       new AskUserTool((toolCallId, args, signal) =>
         this.requestUserAnswer(toolCallId, args, signal),

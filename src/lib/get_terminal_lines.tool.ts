@@ -10,6 +10,11 @@ interface GetTerminalLinesArgs {
 }
 
 export class GetTerminalLinesTool implements Tool {
+  /** Last content returned per frontend, for deduplication. */
+  private lastContent = new WeakMap<Frontend, string>();
+  /** Wall-clock time of the last full read, for the dedup notice. */
+  private lastReadAtMs = 0;
+
   constructor(
     private frontend: Frontend,
     private terminalContext: TerminalContextService,
@@ -23,6 +28,7 @@ export class GetTerminalLinesTool implements Tool {
   description(): string {
     return [
       "Returns the last N lines from the current terminal buffer.",
+      "Pass lines=30-80 for useful context; single-line reads (lines=1) are almost never useful.",
       "When a command is still running, pass wait_seconds to block until it finishes or needs input, instead of calling this repeatedly in a tight loop.",
     ].join(" ");
   }
@@ -49,6 +55,8 @@ export class GetTerminalLinesTool implements Tool {
     const requestedLines = Number.isFinite(args.lines) ? Math.floor(args.lines) : 0;
     const lines = Math.max(1, Math.min(500, requestedLines || 50));
 
+    const monitor = this.commandMonitor.peek(this.frontend);
+    const state = monitor?.getSnapshot().state;
     await this.waitForProgress(args.wait_seconds);
 
     const context = this.terminalContext.getLastNLines(this.frontend, lines);
@@ -56,7 +64,32 @@ export class GetTerminalLinesTool implements Tool {
       throw new Error("Terminal frontend is not ready.");
     }
 
-    return context.content || "No terminal content available.";
+    const content = context.content || "No terminal content available.";
+    if (state === "alt_screen") {
+      // Tell the model a pager/TUI is active: polling is useless here, it
+      // must send input (e.g. "q") via run_shell_command-like input instead.
+      return `${content}\n\n[NOTE: A pager or full-screen TUI is active (alternate screen). No new output will appear until you send input. If this is a pager (e.g. from apt/git), send "q" to exit it, then read the terminal again.]`;
+    }
+    // Deduplicate: while a command is still running, returning the identical
+    // buffer content again and again just burns tokens. Use the monitor's
+    // viewport revision (content-aware, tracks \r-rewrites and scroll) rather
+    // than a raw cursor position, which misses in-place updates.
+    if (monitor?.isBusy()) {
+      if (!monitor.hasNewOutputSinceLastRead()) {
+        const hint =
+          lines < 20
+            ? " Request more lines (e.g. 30-80) for useful context."
+            : "";
+        const ago =
+          this.lastReadAtMs > 0
+            ? ` (~${Math.max(0, Math.round((Date.now() - this.lastReadAtMs) / 1000))}s ago)`
+            : "";
+        return `[No new terminal output since the previous read${ago}. The command is still running — pass wait_seconds (e.g. 60) to block until it finishes instead of polling.]${hint}`;
+      }
+    }
+    this.lastContent.set(this.frontend, content);
+    this.lastReadAtMs = Date.now();
+    return content;
   }
 
   async execSimulated(args: GetTerminalLinesArgs): Promise<string> {
@@ -76,9 +109,24 @@ export class GetTerminalLinesTool implements Tool {
     }
 
     const monitor = this.commandMonitor.peek(this.frontend);
-    if (!monitor || !monitor.isBusy()) {
-      // No active command tracked: fall back to a bounded viewport-change wait.
+    if (!monitor) {
+      // No tracking available (e.g. user-run command): fall back to a bounded
+      // viewport-change wait.
       await this.waitForViewportChange(this.frontend, seconds);
+      return;
+    }
+    const state = monitor.getSnapshot().state;
+    if (state === "alt_screen") {
+      // Inside a pager/TUI the state machine resolves instantly, which makes
+      // the caller poll in a tight loop. Wait for an actual viewport change
+      // (up to the full window) instead.
+      await this.waitForViewportChange(this.frontend, seconds);
+      return;
+    }
+    if (!monitor.isBusy()) {
+      // Command already finished/cancelled: the output is already on screen,
+      // return immediately instead of waiting for viewport changes that will
+      // never come on a static screen.
       return;
     }
 

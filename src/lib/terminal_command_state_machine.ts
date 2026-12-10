@@ -1,5 +1,6 @@
 import { BehaviorSubject, Observable } from "rxjs";
 import { Frontend } from "tabby-terminal";
+import { PromptDetector, Notice } from "./prompt_detector";
 
 export type CommandState =
   | "idle"
@@ -33,9 +34,6 @@ interface Disposable {
 export interface PromptBaseline {
   rawLine: string;
   userHost: string | null;
-  marker: string | null;
-  markerFg: number;
-  markerBold: boolean;
   title: string;
   absY: number;
 }
@@ -59,6 +57,11 @@ export interface CommandWaitResult {
   isSecretPrompt: boolean;
   outputDelta: string;
   lastReadAbsY: number;
+  /**
+   * How completion was determined. "prompt_geometry" is the no-OSC fallback:
+   * geometry alone cannot prove the process exited, so exitCode stays null.
+   */
+  completionSource: "osc133" | "prompt_geometry" | "tracking_timeout" | null;
 }
 
 const DAEMON_CMD_RE =
@@ -74,11 +77,17 @@ const AWAITING_INPUT_RE =
   /(\[[yY]\/[nN]\]|\[[nN]\/[yY]\]|\(yes\/no(?:\/\[fingerprint\])?\)|continue\?|overwrite\b|are you sure|press any key|enter passphrase|password(?:\s+for\s+\S+)?:|\?\s*$)/i;
 const SECRET_PROMPT_RE = /(password|passphrase|pin|token|sudo).*:\s*$/i;
 const REPL_PROMPT_RE = /^(>>>|\.\.\.|In \[\d+\]:|mysql>|postgres[=#]|sqlite>|redis.*>)\s*$/;
-const PROMPT_MARKER_RE = /([$#%❯➜λ>])\s*$/;
+// Left prompt must end with a shell marker (optionally followed by spaces) —
+// the caret appears right after it on an empty input line.
+const LEFT_MARKER_RE = /[$#%❯➜λ>][ ]*$/;
 const USER_HOST_RE = /([a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+)/;
 
 const POLL_INTERVAL_MS = 200;
-const MAX_OBSERVED_GAP_MS = 60_000;
+const MAX_OBSERVED_GAP_MS = 30_000;
+/** Quiet window required before the SM geometry watchdog probes. */
+const GEO_QUIET_MS = 150;
+/** How long matching prompt geometry must persist (SM watchdog). */
+const GEO_STABILITY_MS = 225;
 
 /**
  * Per-tab state machine that observes the xterm buffer/parser and decides when
@@ -110,18 +119,117 @@ export class TerminalCommandStateMachine {
   private currentTitle = "";
 
   private cmdClass: CmdClass = "default";
-  private baseline: PromptBaseline | null = null;
   private cmdStartedAt = 0;
   private lastMutationAt = 0;
   private maxObservedGapMs = 0;
   private altScreenEnteredAt: number | null = null;
+  /** Last read cursor position for the position-based fallback. */
   private lastReportedAbsY = 0;
+  /** Viewport fingerprint at the last full read (null = no full read yet). */
+  private lastViewportRevision: string | null = null;
   private hardDeadlineAt = 0;
   private waitDeadlineAt = 0;
   private waitMode: "initial" | "update" = "initial";
+  /** Prompt-geometry detector (expert module), null when xterm unavailable. */
+  private detector: PromptDetector | null = null;
+  /** Detector run id of the currently tracked command. */
+  private detectorRunId: number | null = null;
+  /** Last armed detector run id (for stopping stale runs). */
+  private lastDetectorRunId: number | null = null;
+  /** Latest prompt-geometry notice from the detector for the current run. */
+  private geometryNotice: Notice | null = null;
+  /**
+   * SM-own prompt-geometry watchdog: snapshot of the idle prompt frame taken
+   * at prepareBeforeSend, plus the first-matched timestamp. The expert
+   * detector's event pipeline can stall after arming (observed in traces:
+   * zero parsed/tick events for the whole run); this watchdog re-reads the
+   * buffer every tick and provides the geometry signal independently.
+   */
+  private geoSnapshot: { cols: number; x: number; left: string; absY: number } | null =
+    null;
+  private geoProbeSince: number | null = null;
+  private geoProbeY: number | null = null;
 
   constructor(private readonly frontend: Frontend) {
     this.bindXtermHooks();
+    this.createDetector();
+  }
+
+  /**
+   * Instantiates the expert prompt detector against the tab's xterm instance.
+   * Its prompt-geometry notices resolve pending waits as UNCONFIRMED (the
+   * command may still own the PTY); only OSC 133 marks real completion.
+   */
+  private createDetector(): void {
+    const xterm = this.getXterm();
+    if (!xterm?.buffer?.active || !xterm?.parser) {
+      return;
+    }
+    try {
+      this.detector = new PromptDetector(xterm as any, {
+        blocked: () => this.isActionableBlocked(),
+        publish: (notice) => this.handleDetectorNotice(notice),
+        trace: (line) => this.traceLines.push(`${Date.now()} ${line}`),
+        traceText: false,
+      });
+    } catch {
+      this.detector = null;
+    }
+  }
+
+  /** Ring buffer of detector trace lines for diagnostics (capped). */
+  private traceLines: string[] = [];
+
+  /** Recent detector trace (oldest last), for debugging detection issues. */
+  public getDetectorTrace(): string[] {
+    return this.traceLines.slice(-256);
+  }
+
+  private handleDetectorNotice(notice: Notice): void {
+    if (notice.run !== this.detectorRunId) {
+      return;
+    }
+    if (notice.completion_source === "osc133") {
+      this.hasShellIntegration = true;
+      this.transition("completed", "osc133", notice.exit_code, false);
+      this.resolveWait("osc133", notice.exit_code, false);
+      return;
+    }
+    // prompt_geometry: the prompt looks returned. Simplified semantics per
+    // user decision: treat it as completion. Departure-latch, stability and
+    // quiet gates still guard against fake prompt-like output.
+    // Stop the detector run: it publishes at most one notice per run, and the
+    // single-slot run must be released or the next prepareBeforeSend throws
+    // "busy" and geometry detection is silently lost for later commands.
+    this.geometryNotice = notice;
+    try {
+      this.detector?.stop(notice.run);
+    } catch {
+      // ignore
+    }
+    this.transition("completed", "prompt_return", null, false);
+    this.resolveWait("prompt_return", null, false);
+  }
+
+  /**
+   * True when an actionable condition (alt-screen, awaiting input, context
+   * switch) currently holds — the detector must not publish prompt-geometry
+   * candidates while another interpreter of the screen owns the state.
+   */
+  private isActionableBlocked(): boolean {
+    if (this.getBufferType() !== "normal") {
+      return true;
+    }
+    if (
+      this.state === "awaiting_input" ||
+      this.state === "context_changed" ||
+      this.state === "cancelled" ||
+      this.state === "completed" ||
+      this.state === "idle"
+    ) {
+      return true;
+    }
+    return false;
   }
 
   private getXterm(): any | null {
@@ -196,7 +304,9 @@ export class TerminalCommandStateMachine {
     registerCsi("h", false);
 
     try {
-      const d = xterm.onWriteParsed(() => this.markActivity());
+      const d = xterm.onWriteParsed(() => {
+        this.markActivity();
+      });
       if (d) {
         this.disposables.push(d);
       }
@@ -210,6 +320,12 @@ export class TerminalCommandStateMachine {
     if (this.activeResolver) {
       this.resolveWait("force_read", null, false);
     }
+    try {
+      this.detector?.dispose();
+    } catch {
+      // ignore
+    }
+    this.detector = null;
     for (const d of this.disposables) {
       try {
         d.dispose();
@@ -233,25 +349,83 @@ export class TerminalCommandStateMachine {
     );
   }
 
+  /**
+   * True when visible buffer content changed since the last read handed out
+   * by buildResult(). Compares the mutable tail (viewport + cursor row),
+   * catching both line-append progress and in-place \r rewrites (spinners,
+   * progress bars) as well as scrollback-trimmed output — cases a raw cursor
+   * position comparison misses.
+   */
+  public hasNewOutputSinceLastRead(): boolean {
+    const tail = this.readViewportRevision();
+    if (this.lastViewportRevision === null) {
+      // No prior full read baseline: treat position movement as progress.
+      return this.getAbsCursorY() > this.lastReportedAbsY;
+    }
+    return tail !== this.lastViewportRevision;
+  }
+
+  /** Stable fingerprint of the mutable region: viewport + current row. */
+  private readViewportRevision(): string {
+    const buf = this.getBuffer();
+    const xterm = this.getXterm();
+    if (!buf || !xterm) {
+      return "";
+    }
+    const rows: string[] = [];
+    for (let i = 0; i < xterm.rows; i++) {
+      const line = buf.getLine(buf.baseY + i);
+      rows.push(line ? line.translateToString(true) : "");
+    }
+    return rows.join("\n");
+  }
+
   public prepareBeforeSend(cmd: string): void {
     this.cmdClass = this.classifyCommand(cmd);
-    this.baseline = this.capturePromptBaseline();
-    this.lastReportedAbsY = this.baseline.absY;
+    this.lastReportedAbsY = this.getAbsCursorY();
+    this.lastViewportRevision = null;
     this.cmdStartedAt = Date.now();
     this.lastMutationAt = this.cmdStartedAt;
     this.maxObservedGapMs = 0;
     this.altScreenEnteredAt = null;
+    this.geometryNotice = null;
+    // Snapshot the idle prompt frame for the SM-own geometry watchdog (a
+    // fallback when the expert detector's event pipeline stalls). Same frame
+    // semantics as the detector: cell slice [0, cursorX) via
+    // translateToString, not raw JS string indices.
+    this.geoSnapshot = this.readPromptFrameSnapshot();
+    this.geoProbeSince = null;
+    this.geoProbeY = null;
+    // Arm the expert detector immediately before sendInput (same JS turn in
+    // the tool layer). Stop any stale run first: the detector is single-slot
+    // and throws "busy" otherwise, which would silently disable geometry
+    // detection for every later command after a run that ended without a
+    // notice (timeout, no-baseline, etc.).
+    this.detectorRunId = null;
+    try {
+      if (this.lastDetectorRunId !== null) {
+        this.detector?.stop(this.lastDetectorRunId);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      this.detectorRunId = this.detector?.prepareBeforeSend() ?? null;
+      this.lastDetectorRunId = this.detectorRunId;
+    } catch {
+      this.detectorRunId = null;
+    }
     this.transition("running", undefined, null, false);
   }
 
-  public waitForCommand(maxTotalMs = 120_000): Promise<CommandWaitResult> {
+  public waitForCommand(maxTotalMs = 60_000): Promise<CommandWaitResult> {
     this.waitMode = "initial";
     const now = Date.now();
     this.hardDeadlineAt = now + maxTotalMs;
     this.waitDeadlineAt = this.hardDeadlineAt;
 
     return new Promise<CommandWaitResult>((resolve) => {
-      this.activeResolver = resolve;
+      this.setActiveResolver(resolve, "wait_elapsed");
       this.startPolling();
     });
   }
@@ -262,21 +436,43 @@ export class TerminalCommandStateMachine {
    * progress-bar tick.
    */
   public waitForUpdate(waitSeconds: number): Promise<CommandWaitResult> {
-    const clampedMs = Math.max(1000, Math.min(waitSeconds * 1000, 60_000));
+    const clampedMs = Math.max(1000, Math.min(waitSeconds * 1000, 30_000));
     this.waitMode = "update";
     this.waitDeadlineAt = Date.now() + clampedMs;
-    this.hardDeadlineAt = Date.now() + clampedMs + 1000;
+    // Never push the hard total deadline backwards; a new read window must not
+    // extend the overall command deadline.
+    this.hardDeadlineAt = Math.max(
+      this.hardDeadlineAt,
+      Date.now() + clampedMs + 1000,
+    );
 
     if (this.state === "idle" || this.state === "completed" || this.state === "cancelled") {
       return Promise.resolve(this.buildResult("prompt_return", null, false));
     }
 
     return new Promise<CommandWaitResult>((resolve) => {
-      this.activeResolver = resolve;
+      this.setActiveResolver(resolve, "wait_elapsed");
       this.startPolling();
     });
   }
 
+  /**
+   * Installs a new wait resolver atomically. If another waiter is pending, it
+   * is resolved first (superseded) so it never hangs forever; the resolver
+   * slot is cleared before the stale promise is resolved so a finally-block
+   * in the stale caller can never detach the new waiter.
+   */
+  private setActiveResolver(
+    resolve: (result: CommandWaitResult) => void,
+    supersedeReason: CompletionReason,
+  ): void {
+    const stale = this.activeResolver;
+    this.activeResolver = null;
+    if (stale) {
+      stale(this.buildResult(supersedeReason, null, false));
+    }
+    this.activeResolver = resolve;
+  }
   public forceRead(): void {
     if (!this.activeResolver) {
       return;
@@ -291,6 +487,17 @@ export class TerminalCommandStateMachine {
    * of showing a misleading "still running".
    */
   public cancel(): void {
+    try {
+      if (this.detectorRunId !== null) {
+        this.detector?.stop(this.detectorRunId);
+      }
+      this.detector?.invalidate("cancelled");
+    } catch {
+      // ignore
+    }
+    this.geoSnapshot = null;
+    this.geoProbeSince = null;
+    this.geoProbeY = null;
     this.transition("cancelled", "force_read", null, false);
     this.resolveWait("force_read", null, false);
   }
@@ -371,7 +578,7 @@ export class TerminalCommandStateMachine {
       if (this.altScreenEnteredAt === null) {
         this.altScreenEnteredAt = now;
       }
-      if (now - this.altScreenEnteredAt >= 1200) {
+      if (now - this.altScreenEnteredAt >= 600) {
         this.transition("alt_screen", "alt_screen", null, false);
         this.resolveWait("alt_screen", null, false);
         return;
@@ -382,27 +589,73 @@ export class TerminalCommandStateMachine {
     this.altScreenEnteredAt = null;
 
     // 2. Context switch (ssh / su / REPL).
-    if (this.cmdClass === "context_switch" && idleMs >= 1500 && elapsedMs >= 500) {
+    if (this.cmdClass === "context_switch" && idleMs >= 750 && elapsedMs >= 250) {
       const curLine = this.getCurrentLineText();
       const isNewPrompt =
         REPL_PROMPT_RE.test(curLine) || this.isDifferentUserHostPrompt(curLine);
       if (isNewPrompt && this.isCursorAtLineEnd()) {
-        this.baseline = this.capturePromptBaseline();
+        this.contextBaseline = this.capturePromptBaseline();
         this.transition("context_changed", "context_changed", null, false);
         this.resolveWait("context_changed", null, false);
         return;
       }
     }
 
-    // 3. Prompt return (fallback when OSC 133 is absent).
-    if (this.cmdClass !== "context_switch" && this.evaluatePromptReturn(elapsedMs, idleMs)) {
+    // 3. Prompt geometry: an unconfirmed "prompt looks returned" notice from
+    // the detector, or the SM-own watchdog below. Simplified semantics per
+    // user decision: prompt return = completion. The notice is latched for
+    // the whole run: once the prompt has been observed to return, later wait
+    // windows resolve immediately instead of blocking on an idle prompt.
+    if (
+      this.cmdClass !== "context_switch" &&
+      this.geometryNotice &&
+      this.geometryNotice.run === this.detectorRunId
+    ) {
       this.transition("completed", "prompt_return", null, false);
       this.resolveWait("prompt_return", null, false);
       return;
     }
 
+    // 3.5. SM-own geometry watchdog: independent re-read of the buffer, in
+    // case the expert detector's event pipeline stalled. Same verdict as a
+    // detector prompt_geometry notice: completion via prompt return.
+    if (this.cmdClass !== "context_switch" && this.geoSnapshot) {
+      const f = this.readPromptFrameSnapshot();
+      const now2 = Date.now();
+      const matched =
+        f !== null &&
+        f.cols === this.geoSnapshot.cols &&
+        f.x === this.geoSnapshot.x &&
+        f.left === this.geoSnapshot.left &&
+        f.absY > this.geoSnapshot.absY; // departure from the baseline line
+      if (
+        matched &&
+        idleMs >= GEO_QUIET_MS &&
+        !this.cursorHidden &&
+        elapsedMs >= 200
+      ) {
+        if (this.geoProbeSince === null || this.geoProbeY !== f!.absY) {
+          this.geoProbeSince = now2;
+          this.geoProbeY = f!.absY;
+        } else if (now2 - this.geoProbeSince >= GEO_STABILITY_MS) {
+          this.geometryNotice = {
+            run: this.detectorRunId ?? -1,
+            state: "completed",
+            completion_source: "prompt_geometry",
+            exit_code: null,
+          };
+          this.transition("completed", "prompt_return", null, false);
+          this.resolveWait("prompt_return", null, false);
+          return;
+        }
+      } else {
+        this.geoProbeSince = null;
+        this.geoProbeY = null;
+      }
+    }
+
     // 4. Interactive input prompt.
-    if (idleMs >= 1200 && this.getCursorX() > 0 && this.isCursorAtLineEnd()) {
+    if (idleMs >= 600 && this.getCursorX() > 0 && this.isCursorAtLineEnd()) {
       const curLine = this.getCurrentLineText();
       if (AWAITING_INPUT_RE.test(curLine)) {
         const isSecret = SECRET_PROMPT_RE.test(curLine);
@@ -413,7 +666,7 @@ export class TerminalCommandStateMachine {
     }
 
     // 5. Daemon ready detection.
-    if (this.cmdClass === "daemon" && idleMs >= 2000) {
+    if (this.cmdClass === "daemon" && idleMs >= 1000) {
       const recentText = this.readDeltaRaw();
       if (DAEMON_READY_RE.test(recentText)) {
         this.transition("daemon_ready", "daemon_ready", null, false);
@@ -422,11 +675,17 @@ export class TerminalCommandStateMachine {
       }
     }
 
-    // 6. Wait window for get_terminal_lines(wait_seconds).
-    if (this.waitMode === "update" && now >= this.waitDeadlineAt) {
-      this.transition("still_running", "wait_elapsed", null, false);
-      this.resolveWait("wait_elapsed", null, false);
-      return;
+    // 6. Wait window for get_terminal_lines(wait_seconds). This is an
+    // until_action_or_completion wait: silence must NOT wake the caller —
+    // quiet compiles, slow downloads and pauses between log lines are normal.
+    // The window only ends on completion, an actionable state above, or the
+    // caller's own deadline (bounded by the RPC timeout in the tool layer).
+    if (this.waitMode === "update") {
+      if (now >= this.waitDeadlineAt) {
+        this.transition("still_running", "wait_elapsed", null, false);
+        this.resolveWait("wait_elapsed", null, false);
+        return;
+      }
     }
 
     // 7. Adaptive idle timeout (initial run_shell_command only).
@@ -449,101 +708,64 @@ export class TerminalCommandStateMachine {
     this.emitTimingUpdate(elapsedMs, idleMs);
   }
 
-  private evaluatePromptReturn(elapsedMs: number, idleMs: number): boolean {
-    if (!this.baseline) {
-      return false;
-    }
-    const absY = this.getAbsCursorY();
+  /** Baseline captured only for context-switch detection (user@host). */
+  private contextBaseline: PromptBaseline | null = null;
 
-    // Echo-gate: shell must have accepted the CR and moved past the command line.
-    if (absY <= this.baseline.absY || elapsedMs < 200) {
-      return false;
+  /**
+   * Reads the current cursor frame in cell coordinates (SM watchdog copy of
+   * the detector's frame semantics). Returns null when the geometry is not a
+   * usable idle-prompt frame (alt buffer, wrapped line, cursor at margin).
+   */
+  private readPromptFrameSnapshot(): {
+    cols: number;
+    x: number;
+    left: string;
+    absY: number;
+  } | null {
+    const buf = this.getBuffer();
+    const xterm = this.getXterm();
+    const cols = xterm?.cols ?? 0;
+    if (!buf || cols <= 0 || buf.type !== "normal") {
+      return null;
     }
-    if (this.cursorHidden) {
-      return false;
+    const absY = buf.baseY + buf.cursorY;
+    const x = buf.cursorX;
+    const line = buf.getLine(absY);
+    if (!line || line.isWrapped || x < 1 || x >= cols) {
+      return null;
     }
-    if (idleMs < 300) {
-      return false;
-    }
-    if (!this.isCursorAtLineEnd()) {
-      return false;
-    }
-
-    const line = this.getCurrentLineText();
-    if (!this.isStrictPromptLine(line)) {
-      return false;
-    }
-
-    let score = 0;
-    const userHostMatch = line.match(USER_HOST_RE);
-    if (this.baseline.userHost && userHostMatch && userHostMatch[1] === this.baseline.userHost) {
-      score += 3;
-    }
-
-    const markerMatch = line.match(PROMPT_MARKER_RE);
-    if (this.baseline.marker && markerMatch && markerMatch[1] === this.baseline.marker) {
-      score += 2;
-    }
-
-    const style = this.getLastNonSpaceCellStyle();
-    if (
-      style &&
-      style.fg === this.baseline.markerFg &&
-      style.bold === this.baseline.markerBold
-    ) {
-      score += 2;
-    }
-
-    if (this.baseline.title && this.currentTitle === this.baseline.title) {
-      score += 2;
-    }
-
-    const prefixLen = Math.min(8, this.baseline.rawLine.length);
-    if (prefixLen >= 3 && line.startsWith(this.baseline.rawLine.slice(0, prefixLen))) {
-      score += 2;
-    }
-
-    return score >= 4;
-  }
-
-  private isStrictPromptLine(line: string): boolean {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.length > 160) {
-      return false;
-    }
-    if (/\d+%/.test(trimmed)) {
-      return false;
-    }
-    if (/[a-zA-Z0-9][%$#>]$/.test(trimmed)) {
-      return false;
-    }
-    return PROMPT_MARKER_RE.test(trimmed);
+    return {
+      cols,
+      x,
+      left: line.translateToString(false, 0, x),
+      absY,
+    };
   }
 
   private isDifferentUserHostPrompt(line: string): boolean {
     const match = line.match(USER_HOST_RE);
-    if (!match || !this.isStrictPromptLine(line)) {
+    if (!match || !LEFT_MARKER_RE.test(line.trim())) {
       return false;
     }
-    return !this.baseline?.userHost || match[1] !== this.baseline.userHost;
+    return !this.contextBaseline?.userHost || match[1] !== this.contextBaseline.userHost;
   }
 
   private computeIdleThresholdMs(elapsedMs: number): number {
     if (this.cmdClass === "daemon") {
-      return 3500;
+      return 1750;
     }
     if (this.cmdClass === "context_switch") {
-      return 4500;
+      return 2250;
     }
 
-    const base = this.cmdClass === "heavy" ? 12_000 : 7000;
-    const cap = this.cmdClass === "heavy" ? 45_000 : 25_000;
-    const lindy = Math.min(elapsedMs * 0.35, 18_000);
-    const gap = Math.min(this.maxObservedGapMs * 2.2, 20_000);
+    const base = this.cmdClass === "heavy" ? 6000 : 3500;
+    const cap = this.cmdClass === "heavy" ? 22_500 : 12_500;
+    const lindy = Math.min(elapsedMs * 0.35, 9000);
+    const gap = Math.min(this.maxObservedGapMs * 2.2, 10_000);
 
     let threshold = Math.min(cap, Math.max(base, lindy, gap));
     if (this.cursorHidden) {
-      threshold = Math.min(cap + 10_000, threshold * 1.5);
+      threshold = Math.min(cap + 5000, threshold * 1.5);
     }
     return threshold;
   }
@@ -565,15 +787,9 @@ export class TerminalCommandStateMachine {
   private capturePromptBaseline(): PromptBaseline {
     const rawLine = this.getCurrentLineText();
     const userHostMatch = rawLine.match(USER_HOST_RE);
-    const markerMatch = rawLine.match(PROMPT_MARKER_RE);
-    const style = this.getLastNonSpaceCellStyle();
-
     return {
       rawLine,
       userHost: userHostMatch ? userHostMatch[1] : null,
-      marker: markerMatch ? markerMatch[1] : null,
-      markerFg: style ? style.fg : -1,
-      markerBold: style ? style.bold : false,
       title: this.currentTitle,
       absY: this.getAbsCursorY(),
     };
@@ -612,25 +828,6 @@ export class TerminalCommandStateMachine {
   private isCursorAtLineEnd(): boolean {
     const line = this.getCurrentLineText();
     return this.getCursorX() >= line.trimEnd().length;
-  }
-
-  private getLastNonSpaceCellStyle(): { fg: number; bold: boolean } | null {
-    const buf = this.getBuffer();
-    if (!buf) {
-      return null;
-    }
-    const line = buf.getLine(this.getAbsCursorY());
-    if (!line) {
-      return null;
-    }
-    const cursorX = this.getCursorX();
-    for (let col = Math.min(cursorX, line.length - 1); col >= 0; col--) {
-      const cell = line.getCell(col);
-      if (cell && cell.getChars().trim().length > 0) {
-        return { fg: cell.getFgColor(), bold: cell.isBold() === 1 };
-      }
-    }
-    return null;
   }
 
   private readDeltaRaw(): string {
@@ -679,6 +876,7 @@ export class TerminalCommandStateMachine {
   ): CommandWaitResult {
     const outputDelta = this.readDeltaRaw();
     this.lastReportedAbsY = this.getAbsCursorY();
+    this.lastViewportRevision = this.readViewportRevision();
     return {
       completed: this.state === "completed",
       state: this.state,
@@ -687,7 +885,28 @@ export class TerminalCommandStateMachine {
       isSecretPrompt,
       outputDelta,
       lastReadAbsY: this.lastReportedAbsY,
+      completionSource: this.completionSourceFor(reason),
     };
+  }
+
+  /**
+   * Classifies how the tracked run reached its outcome. Geometry-based
+   * completion cannot prove process exit, so consumers must treat its exit
+   * code as unknown (null), never as success.
+   */
+  private completionSourceFor(
+    reason: CompletionReason,
+  ): CommandWaitResult["completionSource"] {
+    if (reason === "osc133") {
+      return "osc133";
+    }
+    if (reason === "prompt_return") {
+      return "prompt_geometry";
+    }
+    if (reason === "hard_timeout") {
+      return "tracking_timeout";
+    }
+    return null;
   }
 
   private resolveWait(
