@@ -1,6 +1,9 @@
 import { Component, HostBinding, OnInit } from "@angular/core";
 import { ConfigService } from "tabby-core";
-import { PanelPosition } from "../config";
+import {
+  CommandApprovalThreshold,
+  PanelPosition,
+} from "../config";
 import { checkpointLLMEndpoint } from "../lib/llm_chat_session";
 import { normalizeOpenAIBaseUrl } from "../lib/llm_endpoint";
 
@@ -16,9 +19,12 @@ export class AIAgentSettingsComponent implements OnInit {
   additionalRequestParametersText = "";
   additionalRequestParametersError: string | null = null;
   panelPosition: PanelPosition = "right";
+  autoApproveRiskThreshold: CommandApprovalThreshold = "none";
   panelSizePercent = 40;
   historyLimit = 5;
   injectShellIntegration = false;
+  /** Set when the legacy boolean toggle was migrated in this load. */
+  private approvalThresholdMigrated = false;
   endpointCheckpointStatus:
     | "idle"
     | "checking"
@@ -38,10 +44,15 @@ export class AIAgentSettingsComponent implements OnInit {
     this.additionalRequestParametersText =
       this.config.store.aiAgent.additionalRequestParametersText;
     this.panelPosition = this.config.store.aiAgent.panelPosition ?? "right";
+    this.autoApproveRiskThreshold =
+      this.config.store.aiAgent.autoApproveRiskThreshold ?? "none";
     this.panelSizePercent = this.config.store.aiAgent.panelSizePercent ?? 40;
     this.historyLimit = this.config.store.aiAgent.historyLimit ?? 5;
     this.injectShellIntegration =
       this.config.store.aiAgent.injectShellIntegration ?? false;
+    if (this.approvalThresholdMigrated) {
+      void this.config.save();
+    }
   }
 
   async saveLLMEndpoint(value: string): Promise<void> {
@@ -71,8 +82,11 @@ export class AIAgentSettingsComponent implements OnInit {
     );
   }
 
-  async saveAutoApproveLowRiskCommands(value: boolean): Promise<void> {
-    this.config.store.aiAgent.autoApproveLowRiskCommands = value;
+  async saveAutoApproveRiskThreshold(
+    value: CommandApprovalThreshold,
+  ): Promise<void> {
+    this.autoApproveRiskThreshold = value;
+    this.config.store.aiAgent.autoApproveRiskThreshold = value;
     await this.config.save();
   }
 
@@ -147,6 +161,15 @@ export class AIAgentSettingsComponent implements OnInit {
     this.config.store.aiAgent.apiToken ??= "";
     this.config.store.aiAgent.model ??= "default";
     this.config.store.aiAgent.autoApproveLowRiskCommands ??= false;
+    this.config.store.aiAgent.autoApproveRiskThreshold ??= "none";
+    if (
+      this.config.store.aiAgent.autoApproveLowRiskCommands === true &&
+      this.config.store.aiAgent.autoApproveRiskThreshold === "none"
+    ) {
+      this.config.store.aiAgent.autoApproveRiskThreshold = "low";
+      this.config.store.aiAgent.autoApproveLowRiskCommands = false;
+      this.approvalThresholdMigrated = true;
+    }
     this.config.store.aiAgent.additionalRequestParametersText ??= "";
     this.config.store.aiAgent.additionalRequestParameters ??= {};
     this.config.store.aiAgent.additionalSystemPrompt ??= "";

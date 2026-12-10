@@ -2,12 +2,15 @@ import { ConfigProvider, Platform } from "tabby-core";
 
 export type AIProvider = "openrouter" | "litellm";
 export type PanelPosition = "left" | "right" | "top" | "bottom";
+export type CommandApprovalThreshold = "none" | "low" | "medium" | "high";
 
 export interface AIAgentConfig {
   llmEndpoint: string;
   apiToken: string;
   model: string;
+  /** Legacy boolean toggle, kept only to migrate old configs to the threshold. */
   autoApproveLowRiskCommands: boolean;
+  autoApproveRiskThreshold: CommandApprovalThreshold;
   additionalRequestParametersText: string;
   additionalRequestParameters: Record<string, any>;
   additionalSystemPrompt: string;
@@ -27,6 +30,7 @@ export class AIAgentConfigProvider extends ConfigProvider {
       apiToken: "",
       model: "default",
       autoApproveLowRiskCommands: false,
+      autoApproveRiskThreshold: "none" as CommandApprovalThreshold,
       additionalRequestParametersText: "",
       additionalRequestParameters: {},
       additionalSystemPrompt: "",

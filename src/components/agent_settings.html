@@ -147,27 +147,89 @@
       <div class="title">Command approval</div>
       <div class="description">
         The assistant can propose shell commands with a risk level and an
-        explanation. This option only bypasses prompts for commands classified
-        as <code>low</code> risk; medium and high risk commands still require
-        manual approval.
+        explanation. Commands up to the selected risk level run without
+        prompting; anything riskier still requires manual approval.
       </div>
     </div>
 
     <div class="input-wrap">
-      <label class="toggle-card">
-        <input
-          type="checkbox"
-          [ngModel]="config.store.aiAgent.autoApproveLowRiskCommands"
-          (ngModelChange)="saveAutoApproveLowRiskCommands($event)"
-        />
-        <span class="toggle-copy">
-          <span class="toggle-title">Auto approve low risk commands</span>
-          <span class="toggle-description">
-            Faster for harmless inspection commands, while still requiring
-            review before anything riskier runs.
+      <label class="input-label">Auto-approve risk threshold</label>
+      <div class="approval-radio-group">
+        <label class="approval-radio">
+          <input
+            type="radio"
+            name="autoApproveRiskThreshold"
+            value="none"
+            [checked]="autoApproveRiskThreshold === 'none'"
+            (change)="saveAutoApproveRiskThreshold('none')"
+          />
+          <span class="approval-radio-copy">
+            <span class="approval-radio-title">
+              <i class="fas fa-ban"></i>
+              None
+            </span>
+            <span class="approval-radio-description">
+              Always prompt before any command runs.
+            </span>
           </span>
-        </span>
-      </label>
+        </label>
+        <label class="approval-radio">
+          <input
+            type="radio"
+            name="autoApproveRiskThreshold"
+            value="low"
+            [checked]="autoApproveRiskThreshold === 'low'"
+            (change)="saveAutoApproveRiskThreshold('low')"
+          />
+          <span class="approval-radio-copy">
+            <span class="approval-radio-title">
+              <i class="fas fa-check"></i>
+              Low
+            </span>
+            <span class="approval-radio-description">
+              Faster for harmless inspection commands.
+            </span>
+          </span>
+        </label>
+        <label class="approval-radio">
+          <input
+            type="radio"
+            name="autoApproveRiskThreshold"
+            value="medium"
+            [checked]="autoApproveRiskThreshold === 'medium'"
+            (change)="saveAutoApproveRiskThreshold('medium')"
+          />
+          <span class="approval-radio-copy">
+            <span class="approval-radio-title">
+              <i class="fas fa-exclamation"></i>
+              Medium
+            </span>
+            <span class="approval-radio-description">
+              Also auto-runs medium risk commands; only high risk requires
+              approval.
+            </span>
+          </span>
+        </label>
+        <label class="approval-radio">
+          <input
+            type="radio"
+            name="autoApproveRiskThreshold"
+            value="high"
+            [checked]="autoApproveRiskThreshold === 'high'"
+            (change)="saveAutoApproveRiskThreshold('high')"
+          />
+          <span class="approval-radio-copy">
+            <span class="approval-radio-title">
+              <i class="fas fa-exclamation-triangle"></i>
+              High
+            </span>
+            <span class="approval-radio-description">
+              Auto-run everything, including high risk commands. Use with
+              caution.
+            </span>
+          </span>
+        </label>
+      </div>
     </div>
   </section>
 

@@ -37,6 +37,7 @@ import { TerminalContextService } from "../services/terminal_context.service";
 import { CommandMonitorService } from "../services/command_monitor.service";
 import { CommandState } from "../lib/terminal_command_state_machine";
 import { AskUserTool } from "../lib/ask_user.tool";
+import { CommandApprovalThreshold } from "../config";
 
 type ChatRole = "user" | "assistant" | "reasoning" | "tool";
 type ToolCallStatus =
@@ -80,6 +81,13 @@ interface ChatMessageViewModel {
   collapsed?: boolean;
   toolCallIds?: string[];
   toolCallId?: string | null;
+}
+
+interface ApprovalThresholdOption {
+  value: CommandApprovalThreshold;
+  icon: string;
+  label: string;
+  description: string;
 }
 
 /** View model used to render a persisted session inside the viewer modal. */
@@ -136,6 +144,33 @@ export class AIPanelComponent implements OnInit, AfterViewInit, OnDestroy {
   commandHasIntegration = false;
 
   historyOpen = false;
+  riskMenuOpen = false;
+  readonly approvalThresholdOptions: ApprovalThresholdOption[] = [
+    {
+      value: "none",
+      icon: "fas fa-ban",
+      label: "None",
+      description: "Always prompt before any command runs.",
+    },
+    {
+      value: "low",
+      icon: "fas fa-check",
+      label: "Low",
+      description: "Faster for harmless inspection commands.",
+    },
+    {
+      value: "medium",
+      icon: "fas fa-exclamation",
+      label: "Medium",
+      description: "Auto-runs medium risk; only high risk prompts.",
+    },
+    {
+      value: "high",
+      icon: "fas fa-exclamation-triangle",
+      label: "High",
+      description: "Auto-run everything. Use with caution.",
+    },
+  ];
   historySessions: StoredSessionSummary[] = [];
   historyViewerOpen = false;
   historyViewerSession: StoredSession | null = null;
@@ -147,6 +182,8 @@ export class AIPanelComponent implements OnInit, AfterViewInit, OnDestroy {
   historyMessagesContainer?: ElementRef<HTMLElement>;
   @ViewChild("historyMenu")
   historyMenu?: ElementRef<HTMLElement>;
+  @ViewChild("riskMenu")
+  riskMenu?: ElementRef<HTMLElement>;
 
   constructor(
     private config: ConfigService,
@@ -169,6 +206,16 @@ export class AIPanelComponent implements OnInit, AfterViewInit, OnDestroy {
     this.config.store.aiAgent.apiToken ??= "";
     this.config.store.aiAgent.model ??= "default";
     this.config.store.aiAgent.autoApproveLowRiskCommands ??= false;
+    this.config.store.aiAgent.autoApproveRiskThreshold ??= "none";
+    // One-time migration: legacy boolean toggle becomes the risk threshold.
+    // Kept in memory here; the settings page persists it on the next save.
+    if (
+      this.config.store.aiAgent.autoApproveLowRiskCommands === true &&
+      this.config.store.aiAgent.autoApproveRiskThreshold === "none"
+    ) {
+      this.config.store.aiAgent.autoApproveRiskThreshold = "low";
+      this.config.store.aiAgent.autoApproveLowRiskCommands = false;
+    }
     this.config.store.aiAgent.additionalRequestParametersText ??= "";
     this.config.store.aiAgent.additionalRequestParameters ??= {};
     this.config.store.aiAgent.additionalSystemPrompt ??= "";
@@ -284,7 +331,7 @@ export class AIPanelComponent implements OnInit, AfterViewInit, OnDestroy {
           const needsApproval = toolName === "run_shell_command";
           const needsUserInput = toolName === "ask_user";
           const autoApproved =
-            needsApproval && this.shouldAutoApproveLowRiskCommand(args);
+            needsApproval && this.shouldAutoApproveCommand(args);
           this.upsertToolCall(
             this.toToolCallViewModel(toolCallId, toolName, args, {
               status: needsUserInput
@@ -298,7 +345,7 @@ export class AIPanelComponent implements OnInit, AfterViewInit, OnDestroy {
                 ? "Waiting for user input in the agent panel."
                 : needsApproval
                 ? autoApproved
-                  ? "Auto-approved low-risk command. Sending to terminal..."
+                  ? `Auto-approved ${this.getNormalizedRiskLevel(args) ?? "unknown"} risk command. Sending to terminal...`
                   : null
                 : "Executing tool...",
               errorMessage: null,
@@ -758,24 +805,57 @@ export class AIPanelComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
-  /** Closes the history dropdown when clicking outside of it or pressing Escape. */
+  /** Currently selected auto-approval threshold shown as the header pill. */
+  get autoApproveRiskThreshold(): CommandApprovalThreshold {
+    return this.config.store.aiAgent?.autoApproveRiskThreshold ?? "none";
+  }
+
+  /** Option metadata (icon/label/description) for the selected threshold. */
+  get autoApproveRiskOption(): ApprovalThresholdOption {
+    return (
+      this.approvalThresholdOptions.find(
+        (option) => option.value === this.autoApproveRiskThreshold,
+      ) ?? this.approvalThresholdOptions[0]
+    );
+  }
+
+  toggleRiskMenu(): void {
+    this.riskMenuOpen = !this.riskMenuOpen;
+  }
+
+  /** Applies a threshold picked from the header dropdown and persists it. */
+  setAutoApproveRiskThreshold(value: CommandApprovalThreshold): void {
+    this.config.store.aiAgent ??= {};
+    this.config.store.aiAgent.autoApproveRiskThreshold = value;
+    this.riskMenuOpen = false;
+    void this.config.save();
+  }
+
+  /** Closes open header dropdowns when clicking outside of them or pressing Escape. */
   private handleDocumentClick = (event: MouseEvent): void => {
-    if (!this.historyOpen) {
-      return;
+    if (this.historyOpen && !this.isEventInsideMenu(event, this.historyMenu)) {
+      this.historyOpen = false;
     }
-    const target = event.target as Node | null;
-    const menu = this.historyMenu?.nativeElement;
-    if (menu && target && menu.contains(target)) {
-      return;
+    if (this.riskMenuOpen && !this.isEventInsideMenu(event, this.riskMenu)) {
+      this.riskMenuOpen = false;
     }
-    this.historyOpen = false;
   };
 
   private handleDocumentKeydown = (event: KeyboardEvent): void => {
-    if (event.key === "Escape" && this.historyOpen) {
+    if (event.key === "Escape") {
       this.historyOpen = false;
+      this.riskMenuOpen = false;
     }
   };
+
+  private isEventInsideMenu(
+    event: MouseEvent,
+    menu?: ElementRef<HTMLElement>,
+  ): boolean {
+    const target = event.target as Node | null;
+    const element = menu?.nativeElement;
+    return Boolean(element && target && element.contains(target));
+  }
 
   private refreshHistoryList(): void {
     this.historySessions = this.sessionStore.listArchive();
@@ -1047,12 +1127,31 @@ export class AIPanelComponent implements OnInit, AfterViewInit, OnDestroy {
     return this.config.store.aiAgent?.llmEndpoint?.trim?.() ?? "";
   }
 
-  private shouldAutoApproveLowRiskCommand(args: any): boolean {
-    if (!this.config.store.aiAgent?.autoApproveLowRiskCommands) {
+  /** Risk rank used to compare a command's risk level against the threshold. */
+  private static readonly RISK_LEVEL_RANKS: Record<string, number> = {
+    low: 1,
+    medium: 2,
+    high: 3,
+  };
+
+  /**
+   * Auto-approve a proposed command when its declared risk level does not
+   * exceed the configured threshold. Unknown, missing, or misspelled levels
+   * never get auto-approved regardless of the threshold.
+   */
+  private shouldAutoApproveCommand(args: any): boolean {
+    const threshold =
+      this.config.store.aiAgent?.autoApproveRiskThreshold ?? "none";
+    const thresholdRank = AIPanelComponent.RISK_LEVEL_RANKS[threshold] ?? 0;
+    if (thresholdRank === 0) {
       return false;
     }
 
-    return this.getNormalizedRiskLevel(args) === "low";
+    const level = this.getNormalizedRiskLevel(args);
+    const levelRank = level
+      ? (AIPanelComponent.RISK_LEVEL_RANKS[level] ?? 0)
+      : 0;
+    return levelRank > 0 && levelRank <= thresholdRank;
   }
 
   private getAdditionalRequestParameters(): Record<string, any> {

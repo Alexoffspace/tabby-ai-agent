@@ -65,6 +65,46 @@
         heuristics (no exit code)
       </span>
     </span>
+    <div class="risk-menu" #riskMenu>
+      <button
+        class="risk-pill"
+        type="button"
+        [attr.data-threshold]="autoApproveRiskThreshold"
+        (click)="toggleRiskMenu()"
+      >
+        <i class="fas fa-shield-alt"></i>
+        <span class="risk-pill-text">Auto: {{ autoApproveRiskOption.label }}</span>
+        <i class="fas fa-chevron-down risk-pill-caret" [class.open]="riskMenuOpen"></i>
+        <div class="risk-pill-tooltip" *ngIf="!riskMenuOpen">
+          <div class="risk-pill-tooltip-row">
+            <strong>Auto-approve:</strong>
+            <span>{{ autoApproveRiskOption.label }}</span>
+          </div>
+          <div class="risk-pill-tooltip-row">
+            <span>{{ autoApproveRiskOption.description }}</span>
+          </div>
+          <div class="risk-pill-tooltip-row">
+            <span>Click to change the risk threshold.</span>
+          </div>
+        </div>
+      </button>
+      <div class="risk-dropdown" *ngIf="riskMenuOpen">
+        <button
+          class="risk-option"
+          type="button"
+          *ngFor="let option of approvalThresholdOptions"
+          [class.selected]="autoApproveRiskThreshold === option.value"
+          (click)="setAutoApproveRiskThreshold(option.value)"
+        >
+          <i class="fas risk-option-icon" [class]="option.icon" [attr.data-risk]="option.value"></i>
+          <span class="risk-option-copy">
+            <span class="risk-option-title">{{ option.label }}</span>
+            <span class="risk-option-description">{{ option.description }}</span>
+          </span>
+          <i class="fas fa-check risk-option-check" *ngIf="autoApproveRiskThreshold === option.value"></i>
+        </button>
+      </div>
+    </div>
     <div class="header-actions">
       <label class="tip">
         <button class="btn btn-link btn-sm icon-btn" type="button" (click)="clearChat()">
